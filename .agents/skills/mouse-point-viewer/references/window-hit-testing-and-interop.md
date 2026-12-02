@@ -1,0 +1,18 @@
+# Window hit-testing and Win32 interop
+
+## Current behavior
+
+- `GetWindowFromPoint` switches on Main.ignoreChildWindows: top-level-only uses EnumWindows in Z-order, otherwise iterates top-level windows and descends through the first qualifying child and siblings using GW_CHILD/GW_HWNDNEXT. No recursive traversal. Preserve front-to-back selection, nested child and overlapping sibling tests; not an arbitrary global deepest-window search.
+- Both modes use `IsHitCandidate`: visible, not cloaked, GetWindowRect succeeds, point inside rectangle. `PointInRect` is inclusive left/top, exclusive right/bottom. Respect signed screen coordinates (including monitors left/above primary).
+- `ignoreLayeredWindows` excludes WS_EX_LAYERED. `ignoreTransparentWindows` excludes WS_EX_TRANSPARENT and enables pixel hit-testing; layered candidates get pixel-tested even when neither flag is set. Do not conflate extended styles, alpha composition, DWM cloaking and genuine click-through behavior. Current UI texts: Top-level windows only, Ignore layered windows, Ignore invisible windows.
+- Window sampling heuristic: IsWindowPixelVisible is alpha > 8 OR RGB not pure black. IsScreenPixelVisible requires nonzero alpha and RGB not pure black. These are existing tested heuristics, not universal transparency detection. Black is a legitimate visible color; any semantic change needs explicit regression analysis.
+- `PixelHitTest` takes a 1x1 32bpp ARGB bitmap, BitBlt from a window DC, then samples the screen if BitBlt reports failure. Missing DC or certain failures are conservatively treated as visible. Do not restore the double ReleaseHdc defect; each acquired HDC must be released exactly once before disposing its owning Graphics. Native GetDC/ReleaseDC ownership is separate from Graphics.GetHdc/ReleaseHdc.
+- `GetPixelColorAtScreenPosition` uses desktop GetDC, GetPixel and ReleaseDC in Finally; COLORREF is 0x00BBGGRR (low byte R, then G, B), opaque Color. Do not confuse it with ARGB. Audit CLR_INVALID before assuming a successful sample. Do not dispose or close a borrowed HWND.
+
+## Native correctness and bounded work
+
+- NativeRectangle field order Left, Top, Right, Bottom; RECT coordinates are edges rather than widths. Client coordinates require actual ClientToScreen/ScreenToClient semantics; distinguish client DC from full-window DC. Read pointer-sized values without truncation. Preserve 32-bit GetWindowLong/SetWindowLong versus 64-bit Ptr variants and native ABI, including actual return types and last-error semantics.
+- Query process metadata with PROCESS_QUERY_LIMITED_INFORMATION and SafeProcessHandle, not Process.Handle/full access. Dispose every Process instance. Process disappearance and access restrictions are normal inspection outcomes; report Unknown/N/A instead of elevating privileges. IsWow64Process currently provides the 32/64-bit distinction; do not claim more detailed CPU architecture or access to every protected process.
+- HWND/PID/geometry can change during an inspection; check native results and distinguish unavailable data from genuine zero values. Do not assume a set of separate calls is an atomic snapshot. A disappearing window must not crash the refresh timer. Never modify inspected windows as a workaround for a hit-test failure.
+- Bound native enumeration and repeated work when appropriate; account for mutable Z-order, unusual windows, overlay windows and possible failure of compositor capture. Avoid broad exception swallowing in new code; preserve documented best-effort handling until a deliberate replacement is tested.
+- Tests use owned temporary windows and explicit search options, not unrelated windows, processes, secure desktop or actual personal screen contents.
