@@ -1,0 +1,140 @@
+# Build and test the Windows application and prepare its Inno Setup distribution.
+# Releases are never published automatically; draft mode requires manual publication.
+name: Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      # build-only generates both packages without creating a tag or release.
+      # draft creates a draft release for manual review and publication.
+      mode:
+        description: Publication mode
+        type: choice
+        required: true
+        default: build-only
+        options:
+          - build-only
+          - draft
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          submodules: recursive
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2.0.0
+
+      - name: Restore and build solution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $solution = 'Source/Mouse Point Viewer.sln'
+
+          # Follow the existing AppVeyor restore and build procedure.
+          & dotnet nuget locals all --clear
+          if ($LASTEXITCODE -ne 0) {
+              throw "NuGet cache cleanup failed: $LASTEXITCODE"
+          }
+
+          & nuget.exe restore $solution
+          if ($LASTEXITCODE -ne 0) {
+              throw "NuGet restore failed: $LASTEXITCODE"
+          }
+
+          # Preserve project settings and execute the existing MSBuild targets.
+          & msbuild.exe $solution /p:Configuration=Release /p:GenerateResourceUsePreserializedResources=false /maxcpucount
+          if ($LASTEXITCODE -ne 0) {
+              throw "MSBuild failed: $LASTEXITCODE"
+          }
+
+      - name: Run .NET Framework unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $solution = 'Source/Mouse Point Viewer.sln'
+          $results = Join-Path $env:RUNNER_TEMP 'test-results'
+
+          # Run the documented safe test subset without rebuilding.
+          # Native/system integration requires separate authorized verification.
+          Write-Host "Test filter: TestCategory!=UI"
+          & dotnet test $solution -c Release --no-build --filter 'TestCategory!=UI' --results-directory $results --logger 'trx;LogFileName=results.trx'
+          if ($LASTEXITCODE -ne 0) {
+              throw "Unit tests failed: $LASTEXITCODE"
+          }
+
+          [xml]$report = Get-Content -LiteralPath (Join-Path $results 'results.trx') -Raw
+          $counters = $report.SelectSingleNode("//*[local-name()='ResultSummary']/*[local-name()='Counters']")
+          if ($null -eq $counters) {
+              throw 'Missing test result counters.'
+          }
+          if ([int]$counters.GetAttribute('executed') -le 0 -or [int]$counters.GetAttribute('failed') -ne 0) {
+              throw 'No tests executed or test failures detected.'
+          }
+          Write-Host "Tests: $($counters.GetAttribute('passed')) passed, $($counters.GetAttribute('total')) total, $($counters.GetAttribute('notExecuted')) not executed."
+
+      - name: Stage application binaries
+        shell: python
+        run: |
+          import os
+          import shutil
+          import zipfile
+          from pathlib import Path
+
+          workspace = Path(os.environ['GITHUB_WORKSPACE'])
+          project = workspace / 'Source/Mouse Point Viewer'
+          source = project / 'bin/AnyCPU/Release'
+          target = Path(os.environ['RUNNER_TEMP']) / 'application'
+
+          required = (
+              'Mouse Point Viewer.exe',
+              'Mouse Point Viewer.exe.config',
+          )
+          for name in required:
+              if not (source / name).is_file():
+                  raise FileNotFoundError(f'Required distribution file missing: {name}')
+
+          # Use fresh build output, not the binaries stored in the installer ZIP.
+          shutil.copytree(source, target)
+
+          print('Staged application and required distribution resources.')
+
+      - name: Upload application binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: application
+          path: ${{ runner.temp }}/application/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+
+  release:
+    needs: build
+    permissions:
+      contents: write
+    uses: ElektroStudios/Reusable-Workflows/.github/workflows/inno-setup-release.yml@main
+    with:
+      installer-archive: '# Inno Setup Source-Code.zip'
+      changelog-path: 'Docs/CHANGELOG.md'
+      executable: 'Mouse Point Viewer.exe'
+
+      # Replace the legacy application payload, leaving the original ZIP unchanged.
+      replace-app-payload: true
+
+      # Exclude PDB symbols and assembly XML documentation from both packages.
+      # Preserve runtime dependencies and configuration files.
+      remove-dotnet-development-files: true
+
+      asset-prefix: 'Mouse Point Viewer'
+      installer-name-format: '{prefix} v{version} SETUP.exe'
+      archive-name-format: '{prefix} v{version} PORTABLE.zip'
+      artifact-name: application
+      mode: ${{ inputs.mode }}
